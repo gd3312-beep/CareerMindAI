@@ -1,4 +1,4 @@
-CareerMind AI
+# CareerMind AI
 
 CareerMind AI explores semantic candidate retrieval and ranking for modern recruitment systems.
 
@@ -6,18 +6,19 @@ Traditional applicant tracking systems rely heavily on exact keyword matching, w
 
 The repository is being developed incrementally as part of an ML engineering project and currently focuses on building a simple retrieval and ranking pipeline before moving toward more advanced models.
 
-⸻
+---
 
-Problem
+## Problem
 
 Given a job description and a collection of candidate profiles, retrieve and rank the most relevant candidates based on their skills, experience, education, and overall semantic similarity to the role.
 
 Rather than relying only on keyword overlap, the goal is to incorporate contextual text representations and structured candidate features to improve recommendation quality.
 
-⸻
+---
 
-Current Pipeline
+## Current Pipeline
 
+```text
 Job Description
         │
         ▼
@@ -35,74 +36,81 @@ Candidate Ranking
         │
         ▼
 Top-K Recommendations
+```
 
-⸻
+---
 
-Current Progress
+## Current Progress
 
 Current work focuses on building the retrieval pipeline and establishing a reproducible baseline.
 
 Implemented:
 
-* candidate profile parsing
-* text normalization utilities
-* skill normalization
-* BM25 lexical retrieval
-* baseline embedding generation
-* feature extraction utilities
-* simple ranking baseline
-* basic evaluation scripts
+- candidate profile parsing
+- text normalization utilities
+- skill normalization
+- BM25 lexical retrieval
+- baseline embedding generation
+- feature extraction utilities
+- simple ranking baseline
+- basic evaluation scripts
 
 The current implementation is intended as a baseline and will be extended as the project evolves.
 
-⸻
+---
 
-Repository Structure
+## Repository Structure
 
+```text
 CareerMind-AI/
+
 README.md
 requirements.txt
 config.py
 main.py
+
 src/
     preprocessing/
     retrieval/
     features/
     ranking/
     utils/
+
 data/
     raw/
     processed/
+
 configs/
 tests/
 notebooks/
 outputs/
+```
 
-⸻
+---
 
-Next Steps
+## Next Steps
 
-* improve candidate preprocessing
-* evaluate hybrid retrieval strategies
-* expand feature engineering from career history and education
-* experiment with learning-to-rank approaches
-* compare lexical and semantic retrieval quality
-* build a reproducible evaluation benchmark
+- improve candidate preprocessing
+- evaluate hybrid retrieval strategies
+- expand feature engineering from career history and education
+- experiment with learning-to-rank approaches
+- compare lexical and semantic retrieval quality
+- build a reproducible evaluation benchmark
 
-⸻
+---
 
-Technology Stack
+## Technology Stack
 
-* Python
-* NumPy
-* Pandas
-* scikit-learn
-* Sentence Transformers
-* BM25
-* FAISS (planned)
+- Python
+- NumPy
+- Pandas
+- scikit-learn
+- Sentence Transformers
+- BM25
+- FAISS (planned)
 
-⸻
+---
 
-Status
+## Status
 
 This project is currently under active development and serves as an exploration of semantic search and ranking techniques for talent intelligence systems.
