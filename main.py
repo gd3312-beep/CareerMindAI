@@ -12,6 +12,13 @@ Usage:
 import argparse
 import logging
 import time
+import os
+import sys
+
+# macOS FAISS and PyTorch can load conflicting OpenMP runtimes.
+if sys.platform == "darwin":
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +31,7 @@ from src.preprocessing.parser import parse_candidate, parse_job_description, par
 from src.ranking.ranker import load_ranker, predict_scores, rank_candidates, train_ranker
 from src.retrieval.bm25 import bm25_search, build_bm25_index
 from src.retrieval.embeddings import build_faiss_index, dense_search, encode_texts, load_embedding_model
-from src.retrieval.hybrid import hybrid_search
+from src.retrieval.hybrid import aligned_scores, combine_rankings, expand_shortlist, hybrid_search, shortlist
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-8s | %(name)s — %(message)s",
@@ -57,20 +64,18 @@ def build_pipeline(candidates_raw: list[dict], parse_fn=parse_candidate, cache_p
 
 def retrieve_and_rank(
     job, candidates, corpus, bm25_index, embed_model, dense_index,
-    model=None, top_k=50, use_redrob_features=False,
+    model=None, top_k=50, use_redrob_features=False, preserve_retrieval=True,
 ):
     """Run hybrid retrieval + feature extraction + ranking for one job."""
-    bm25_results = bm25_search(bm25_index, job["text"], top_k=top_k)
+    if top_k <= 0 or not candidates:
+        return []
+    pool_size = max(top_k, TOP_K) if preserve_retrieval else top_k
+    bm25_results = bm25_search(bm25_index, job["text"], top_k=pool_size)
     query_emb = encode_texts(embed_model, [job["text"]])
-    dense_results = dense_search(dense_index, query_emb, top_k=top_k)
-    hybrid_results = hybrid_search(bm25_results, dense_results, top_k=top_k)
+    dense_results = dense_search(dense_index, query_emb, top_k=pool_size)
+    hybrid_results = hybrid_search(bm25_results, dense_results, top_k=pool_size)
 
-    bm25_dict = dict(bm25_results)
-    dense_dict = dict(dense_results)
-    scores = {
-        idx: (bm25_dict.get(idx, 0.0), dense_dict.get(idx, 0.0))
-        for idx, _ in hybrid_results
-    }
+    scores = aligned_scores([idx for idx, _ in hybrid_results], bm25_results, dense_results)
 
     retrieved_candidates = [candidates[idx] for idx, _ in hybrid_results]
 
@@ -80,7 +85,10 @@ def retrieve_and_rank(
         features = build_feature_matrix(retrieved_candidates, job, scores)
 
     ids = [candidates[idx]["id"] for idx, _ in hybrid_results]
-    return rank_candidates(features, ids, model=model)
+    ranked = rank_candidates(features, ids, model=model)
+    if preserve_retrieval:
+        ranked = combine_rankings(ids, ranked)
+    return ranked[:top_k]
 
 
 # ── Commands ─────────────────────────────────────────────────────────
@@ -111,15 +119,7 @@ def cmd_retrieve(args):
         print(f"{rank:<6} {cid:<6} {score:>8.3f}")
 
 
-def cmd_train(args):
-    """Train a ranking model on labeled data."""
-    candidates_raw = load_candidates()
-    jobs_raw = load_jobs()
-    labels = load_relevance_labels()
-
-    candidates, corpus, bm25_index, embed_model, dense_index = build_pipeline(candidates_raw)
-    jobs = [parse_job_description(j) for j in jobs_raw]
-
+def fit_jobs(jobs, labels, candidates, corpus, bm25_index, embed_model, dense_index, path=None):
     all_features, all_labels, group_sizes = [], [], []
 
     for job in jobs:
@@ -139,7 +139,12 @@ def cmd_train(args):
         group_sizes.append(len(candidates))
 
     logger.info("training data: %d samples, %d groups", len(all_labels), len(group_sizes))
-    model = train_ranker(np.array(all_features), np.array(all_labels), group_sizes, model_path=MODEL_PATH)
+    return train_ranker(np.array(all_features), np.array(all_labels), group_sizes, model_path=path)
+
+
+def cmd_train(args):
+    jobs = [parse_job_description(j) for j in load_jobs()]
+    fit_jobs(jobs, load_relevance_labels(), *build_pipeline(load_candidates()), path=MODEL_PATH)
     print(f"\nModel saved to {MODEL_PATH}")
 
 
@@ -152,22 +157,48 @@ def cmd_evaluate(args):
     candidates, corpus, bm25_index, embed_model, dense_index = build_pipeline(candidates_raw)
     jobs = [parse_job_description(j) for j in jobs_raw]
 
-    model = None
-    if MODEL_PATH.exists():
-        model = load_ranker(MODEL_PATH)
-        logger.info("evaluating with trained ranker from %s", MODEL_PATH.name)
-
     def pipeline_fn(job, _):
-        return retrieve_and_rank(job, candidates, corpus, bm25_index, embed_model, dense_index, model=model, top_k=TOP_K)
+        train_jobs = [other for other in jobs if other["id"] != job["id"] and other["id"] in labels]
+        if not train_jobs:
+            raise ValueError("Evaluation requires at least two labeled jobs")
+        model = fit_jobs(train_jobs, labels, candidates, corpus, bm25_index, embed_model, dense_index)
+        return retrieve_and_rank(job, candidates, corpus, bm25_index, embed_model, dense_index,
+                                 model=model, top_k=TOP_K)
 
     metrics = evaluate_pipeline(jobs, candidates, labels, pipeline_fn)
-    tag = "trained" if model else "baseline"
+    tag = "leave-one-job-out"
     print(f"\n{'=' * 44}")
     print(f"  CareerMind AI — Evaluation ({tag})")
     print(f"{'=' * 44}")
     for metric, value in sorted(metrics.items()):
         print(f"  {metric:<16} {value:.4f}")
     print(f"{'=' * 44}")
+
+
+def career_search(job, candidates, model, limit, cache_path=None):
+    texts = [" ".join([c.get("current_title", ""), c.get("experience_text", "")]).strip()
+             for c in candidates]
+    vectors = encode_texts(model, texts, cache_path=cache_path)
+    query = encode_texts(model, [job["title"] + " " + job["description"]])
+    hits = dense_search(build_faiss_index(vectors), query, len(texts))
+    return [(i, score) for i, score in hits if texts[i]][:limit]
+
+
+def blend_cross_encoder(job, candidates, ranked):
+    from src.retrieval.reranker import rerank
+
+    positions = {c["id"]: i for i, c in enumerate(candidates)}
+    indices = [positions[cid] for cid, _ in ranked]
+    cross = dict(rerank(job["text"], candidates, indices))
+
+    def normalize(values):
+        values = np.asarray(values)
+        return (values - values.min()) / (np.ptp(values) or 1.0)
+
+    features = normalize([score for _, score in ranked])
+    semantic = normalize([cross[i] for i in indices])
+    blended = [(cid, float(score)) for (cid, _), score in zip(ranked, 0.85 * features + 0.15 * semantic)]
+    return sorted(blended, key=lambda pair: pair[1], reverse=True)
 
 
 def cmd_challenge(args):
@@ -205,88 +236,39 @@ def cmd_challenge(args):
         candidates_raw, parse_fn=parse_redrob_candidate, cache_path=cache_path,
     )
 
-    # Retrieve all candidates (rank all, not just top-k retrieval)
-    logger.info("running hybrid retrieval...")
-    retrieve_k = min(len(candidates), 500)  # retrieve top 500, then re-rank
-
-    bm25_results = bm25_search(bm25_index, job["text"], top_k=retrieve_k)
-    query_emb = encode_texts(embed_model, [job["text"]])
-    dense_results = dense_search(dense_index, query_emb, top_k=retrieve_k)
-    hybrid_results = hybrid_search(bm25_results, dense_results, top_k=retrieve_k)
-
-    # Cross-encoder re-ranking (optional) — provides semantic relevance scores
-    use_rerank = not getattr(args, 'no_rerank', False)
-    cross_encoder_scores = None
-    if use_rerank:
-        from src.retrieval.reranker import rerank
-        hybrid_indices = [idx for idx, _ in hybrid_results]
-        reranked = rerank(job["text"], candidates, hybrid_indices, top_k=retrieve_k)
-        cross_encoder_scores = {idx: score for idx, score in reranked}
-        logger.info("cross-encoder re-ranking complete")
-
-    bm25_dict = dict(bm25_results)
-    dense_dict = dict(dense_results)
-    scores = {
-        idx: (bm25_dict.get(idx, 0.0), dense_dict.get(idx, 0.0))
-        for idx, _ in hybrid_results
-    }
-
-    retrieved_candidates = [candidates[idx] for idx, _ in hybrid_results]
-    features = build_redrob_feature_matrix(retrieved_candidates, job, scores)
-    ids = [candidates[idx]["id"] for idx, _ in hybrid_results]
-
-    # ── Ranking ───────────────────────────────────────────────────
-    # Primary: domain-aware weighted features (skill_jaccard, title_domain_match,
-    #          ai_domain_score, red_flag_count, etc.)
-    # Secondary: cross-encoder as a small tie-breaker.
-    #
-    # Why not distill from the cross-encoder?
-    #   ms-marco-MiniLM is trained for web search queries, NOT job-candidate
-    #   matching. It scores Business Analysts above AI Engineers because
-    #   generic resume text matches query terms. Distilling from it produces
-    #   a model that ignores skills and domain — exactly the wrong behavior.
-    #
-    # The correct learning path:
-    #   python main.py train  →  trains from labeled relevance data
-    #   The challenge pipeline uses hand-crafted domain features as primary
-    #   signal, with cross-encoder as a weak semantic tie-breaker.
-
-    model = None
-    if CHALLENGE_MODEL_PATH.exists():
-        model = load_ranker(CHALLENGE_MODEL_PATH)
-        logger.info("using pre-trained ranker from labeled data")
-
+    bm25 = bm25_search(bm25_index, job["text"], len(candidates))
+    query = encode_texts(embed_model, [job["text"]])
+    dense = dense_search(dense_index, query, len(candidates))
+    core = hybrid_search(bm25[:500], dense[:500], top_k=500)
+    fused = core
+    if not args.baseline:
+        if args.extra_channels:
+            career = career_search(job, candidates, embed_model, args.channel_k,
+                                   cache_path.with_suffix(".career.npy"))
+            extra = shortlist(job, candidates, bm25[:args.channel_k], dense[:args.channel_k],
+                              career, args.pool_k, args.channel_k)
+        else:
+            extra = hybrid_search(bm25[:args.channel_k], dense[:args.channel_k], top_k=args.pool_k)
+        fused = expand_shortlist(core, extra, args.pool_k)
+        logger.info("retained %d original candidates, added %d", min(len(core), len(fused)),
+                    max(0, len(fused) - len(core)))
+    indices = [idx for idx, _ in fused]
+    scores = aligned_scores(indices, bm25, dense)
+    selected = [candidates[idx] for idx in indices]
+    features = build_redrob_feature_matrix(selected, job, scores)
+    ids = [candidate["id"] for candidate in selected]
+    model = load_ranker(CHALLENGE_MODEL_PATH) if CHALLENGE_MODEL_PATH.exists() else None
     results = rank_candidates(features, ids, model=model)
-
-    # Blend with cross-encoder as a tie-breaker (low weight)
-    if cross_encoder_scores is not None:
-        ce_by_id = {}
-        for idx, _ in hybrid_results:
-            cid = candidates[idx]["id"]
-            ce_by_id[cid] = cross_encoder_scores.get(idx, min(cross_encoder_scores.values()))
-        ce_min = min(ce_by_id.values())
-        ce_max = max(ce_by_id.values())
-        ce_range = ce_max - ce_min if ce_max > ce_min else 1.0
-
-        f_scores = {cid: s for cid, s in results}
-        f_min = min(f_scores.values())
-        f_max = max(f_scores.values())
-        f_range = f_max - f_min if f_max > f_min else 1.0
-
-        # 85% features (domain-aware) + 15% cross-encoder (semantic tie-breaker)
-        alpha = 0.85
-        blended = []
-        for cid, feat_score in results:
-            feat_norm = (feat_score - f_min) / f_range
-            ce_norm = (ce_by_id.get(cid, ce_min) - ce_min) / ce_range
-            final = alpha * feat_norm + (1.0 - alpha) * ce_norm
-            blended.append((cid, final))
-
-        results = sorted(blended, key=lambda x: x[1], reverse=True)
-        logger.info(
-            "final ranking: %.0f%% features + %.0f%% cross-encoder",
-            alpha * 100, (1 - alpha) * 100,
-        )
+    if not args.baseline:
+        # Reserved slots control admission only. Use wider fusion scores for ranking.
+        wider_scores = dict(extra)
+        retrieval_order = sorted(fused, key=lambda hit: wider_scores.get(hit[0], 0), reverse=True)
+        results = combine_rankings([candidates[i]["id"] for i, _ in retrieval_order], results)
+    logger.info("feature-ranked %d candidates", len(results))
+    use_cross_encoder = not args.no_rerank
+    if use_cross_encoder:
+        results = results[:500 if args.baseline else args.rerank_k]
+        results = blend_cross_encoder(job, candidates, results)
     elapsed = time.time() - t0
 
     # Print top results
@@ -294,14 +276,11 @@ def cmd_challenge(args):
     print(f"\n{'=' * 70}")
     print(f"  Challenge Results ({len(candidates_raw)} candidates, {elapsed:.1f}s)")
     print(f"{'=' * 70}")
-    if cross_encoder_scores is not None and model:
-        mode = "trained model + cross-encoder"
-    elif cross_encoder_scores is not None:
-        mode = "features + cross-encoder (85/15)"
-    elif model:
-        mode = "trained model"
-    else:
-        mode = "weighted-sum features"
+    mode = "trained model" if model else "weighted features"
+    if not args.baseline:
+        mode = f"retrieval + {mode} (rank fusion)"
+    if use_cross_encoder:
+        mode += " + cross-encoder (85/15)"
     print(f"  Ranking mode: {mode}")
     print(f"  {'Rank':<6} {'ID':<16} {'Score':>10}  {'Title'}")
     print(f"  {'-' * 64}")
@@ -359,26 +338,52 @@ def cmd_ablation(args):
         hybrid_r = hybrid_search(bm25_r, dense_r, top_k=TOP_K)
         return [(candidates[idx]["id"], score) for idx, score in hybrid_r]
 
-    def full_pipeline(job, _):
-        return retrieve_and_rank(
-            job, candidates, corpus, bm25_index, embed_model, dense_index, top_k=TOP_K
-        )
+    def multi(job, _, with_features=False, trained=False, preserve=False):
+        limit = args.channel_k
+        lexical = bm25_search(bm25_index, job["text"], len(candidates))
+        dense = dense_search(dense_index, encode_texts(embed_model, [job["text"]]), len(candidates))
+        career = career_search(job, candidates, embed_model, limit, ROOT / "outputs" / "career.npy")
+        fused = shortlist(job, candidates, lexical[:limit], dense[:limit], career, args.pool_k, limit)
+        if preserve:
+            core = hybrid_search(lexical[:10], dense[:10], top_k=10)
+            fused = expand_shortlist(core, fused, args.pool_k)
+        if not with_features:
+            # An expanded shortlist reserves core slots, so preserve its order in metrics.
+            return [(candidates[i]["id"], -rank) for rank, (i, _) in enumerate(fused)]
+        indices = [i for i, _ in fused]
+        scores = aligned_scores(indices, lexical, dense)
+        rows = build_feature_matrix([candidates[i] for i in indices], job, scores)
+        model = None
+        if trained:
+            others = [j for j in jobs if j["id"] != job["id"] and j["id"] in labels]
+            model = fit_jobs(others, labels, candidates, corpus, bm25_index, embed_model, dense_index)
+        return rank_candidates(rows, [candidates[i]["id"] for i in indices], model=model)
 
     configs = [
         ("BM25 Only", bm25_only),
         ("Dense Only", dense_only),
         ("Hybrid (RRF)", hybrid_only),
-        ("Full Pipeline", full_pipeline),
+        ("Aligned baseline", lambda job, _: retrieve_and_rank(job, candidates, corpus, bm25_index,
+                                                              embed_model, dense_index, top_k=args.pool_k,
+                                                              preserve_retrieval=False)),
+        ("V2 complete", lambda job, _: retrieve_and_rank(job, candidates, corpus, bm25_index,
+                                                        embed_model, dense_index, top_k=len(candidates))),
+        ("Four channels", multi),
+        ("Expanded pool", lambda j, p: multi(j, p, preserve=True)),
+        ("Expanded + ML", lambda j, p: multi(j, p, True, True, preserve=True)),
+        ("Four + features", lambda j, p: multi(j, p, True)),
+        ("Four + held-out ML", lambda j, p: multi(j, p, True, True)),
+        ("Four + features + CE", lambda j, p: blend_cross_encoder(j, p, multi(j, p, True))),
     ]
 
     print(f"\n{'=' * 70}")
     print(f"  CareerMind AI — Ablation Study")
     print(f"{'=' * 70}")
-    print(f"  {'Model':<20} {'NDCG@5':>8} {'NDCG@10':>8} {'P@10':>8} {'R@10':>8} {'MRR':>8} {'MAP':>8}")
+    print(f"  {'Model':<20} {'NDCG@5':>8} {'NDCG@10':>8} {'P@10':>8} {'R@10':>8} {'R@5':>8} {'MAP':>8} R@{args.pool_k}")
     print(f"  {'-' * 64}")
 
     for name, fn in configs:
-        metrics = evaluate_pipeline(jobs, candidates, labels, fn)
+        metrics = evaluate_pipeline(jobs, candidates, labels, fn, sorted({5, 10, args.pool_k}))
         if metrics:
             print(
                 f"  {name:<20}"
@@ -386,8 +391,9 @@ def cmd_ablation(args):
                 f" {metrics.get('ndcg@10', 0):>8.4f}"
                 f" {metrics.get('precision@10', 0):>8.4f}"
                 f" {metrics.get('recall@10', 0):>8.4f}"
-                f" {metrics.get('mrr', 0):>8.4f}"
+                f" {metrics.get('recall@5', 0):>8.4f}"
                 f" {metrics.get('map', 0):>8.4f}"
+                f" {metrics[f'recall@{args.pool_k}']:>8.4f}"
             )
         else:
             print(f"  {name:<20}  (no labeled data)")
@@ -417,11 +423,24 @@ def main():
     p_challenge.add_argument("--top-k", type=int, default=20, help="Number of results to display")
     p_challenge.add_argument("--output", type=str, default=None, help="Output CSV path")
     p_challenge.add_argument("--no-rerank", action="store_true", help="Skip cross-encoder re-ranking")
-    p_challenge.add_argument("--retrain", action="store_true", help="Force re-train ranker from cross-encoder")
+    p_challenge.add_argument("--baseline", action="store_true", help="Two-channel top 500 with aligned scores")
+    p_challenge.add_argument("--extra-channels", action="store_true", help="Add skill and career channels")
+    p_challenge.add_argument("--channel-k", type=int, default=5000)
+    p_challenge.add_argument("--pool-k", type=int, default=5000)
+    p_challenge.add_argument("--rerank-k", type=int, default=500)
 
-    subparsers.add_parser("ablation", help="Run ablation study across pipeline components")
+    ablation = subparsers.add_parser("ablation", help="Compare retrieval and ranking on labeled jobs")
+    ablation.add_argument("--channel-k", type=int, default=10)
+    ablation.add_argument("--pool-k", type=int, default=10)
 
     args = parser.parse_args()
+    if args.command in {"challenge", "ablation"} and min(args.channel_k, args.pool_k) <= 0:
+        parser.error("channel-k and pool-k must be positive")
+    if args.command == "challenge":
+        if args.rerank_k < 100 or args.pool_k < 500 or args.channel_k < 500:
+            parser.error("challenge requires channel-k and pool-k >= 500 and rerank-k >= 100")
+        if args.baseline and args.extra_channels:
+            parser.error("choose either --baseline or --extra-channels")
 
     if args.command == "retrieve":
         cmd_retrieve(args)

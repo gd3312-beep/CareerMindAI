@@ -278,11 +278,8 @@ def _keyword_ratio(text: str, keywords: set[str]) -> float:
 def _detect_seniority(title: str) -> float:
     """Parse seniority level from a job title."""
     title_lower = title.lower()
-    best = 0.4  # default: mid-level
-    for keyword, level in SENIORITY_MAP.items():
-        if keyword in title_lower:
-            best = max(best, level)
-    return best
+    return max((level for keyword, level in SENIORITY_MAP.items()
+                if re.search(rf"\b{keyword}\b", title_lower)), default=0.4)
 
 
 def _get_title_domain(title: str) -> str | None:
