@@ -11,13 +11,13 @@ from math import log2
 logger = logging.getLogger(__name__)
 
 
-def ndcg_at_k(y_true: list[float], y_pred: list[float], k: int) -> float:
+def ndcg_at_k(y_true: list[float], y_pred: list[float], k: int, *, all_labels=None) -> float:
     """Compute NDCG@K."""
     order = sorted(range(len(y_pred)), key=lambda i: y_pred[i], reverse=True)
     gains = [y_true[order[i]] if i < len(order) else 0.0 for i in range(k)]
     discounts = [1.0 / log2(i + 2) for i in range(k)]
     dcg = sum(g * d for g, d in zip(gains, discounts))
-    ideal = sorted(y_true, reverse=True)[:k]
+    ideal = sorted(y_true if all_labels is None else all_labels, reverse=True)[:k]
     idcg = sum(g * d for g, d in zip(ideal, discounts))
     return dcg / idcg if idcg > 0 else 0.0
 
@@ -29,9 +29,9 @@ def precision_at_k(y_true: list[float], y_pred: list[float], k: int) -> float:
     return hits / k
 
 
-def recall_at_k(y_true: list[float], y_pred: list[float], k: int) -> float:
+def recall_at_k(y_true: list[float], y_pred: list[float], k: int, *, all_labels=None) -> float:
     """Compute Recall@K (fraction of all relevant items found in top-k)."""
-    total_relevant = sum(1 for y in y_true if y > 0)
+    total_relevant = sum(y > 0 for y in (y_true if all_labels is None else all_labels))
     if total_relevant == 0:
         return 0.0
     order = sorted(range(len(y_pred)), key=lambda i: y_pred[i], reverse=True)
@@ -48,10 +48,10 @@ def mrr(y_true: list[float], y_pred: list[float]) -> float:
     return 0.0
 
 
-def average_precision(y_true: list[float], y_pred: list[float]) -> float:
+def average_precision(y_true: list[float], y_pred: list[float], *, all_labels=None) -> float:
     """Compute Average Precision for a single query."""
     order = sorted(range(len(y_pred)), key=lambda i: y_pred[i], reverse=True)
-    total_relevant = sum(1 for y in y_true if y > 0)
+    total_relevant = sum(y > 0 for y in (y_true if all_labels is None else all_labels))
     if total_relevant == 0:
         return 0.0
 
@@ -77,17 +77,19 @@ def evaluate_query(
     y_true: list[float],
     y_pred: list[float],
     k_values: list[int] | None = None,
+    *,
+    all_labels: list[float] | None = None,
 ) -> dict[str, float]:
     """Compute all metrics for a single query."""
     k_values = k_values or [5, 10]
     metrics: dict[str, float] = {}
     for k in k_values:
-        metrics[f"ndcg@{k}"] = ndcg_at_k(y_true, y_pred, k)
+        metrics[f"ndcg@{k}"] = ndcg_at_k(y_true, y_pred, k, all_labels=all_labels)
         metrics[f"precision@{k}"] = precision_at_k(y_true, y_pred, k)
-        metrics[f"recall@{k}"] = recall_at_k(y_true, y_pred, k)
+        metrics[f"recall@{k}"] = recall_at_k(y_true, y_pred, k, all_labels=all_labels)
         metrics[f"hit_rate@{k}"] = hit_rate(y_true, y_pred, k)
     metrics["mrr"] = mrr(y_true, y_pred)
-    metrics["map"] = average_precision(y_true, y_pred)
+    metrics["map"] = average_precision(y_true, y_pred, all_labels=all_labels)
     return metrics
 
 
@@ -127,7 +129,9 @@ def evaluate_pipeline(
         job_labels = labels[job_id]
         true_labels = [float(job_labels.get(cid, 0)) for cid in candidate_ids]
 
-        query_metrics = evaluate_query(true_labels, pred_scores, k_values)
+        # Missing candidates affect the ideal ranking and recall denominator.
+        query_metrics = evaluate_query(true_labels, pred_scores, k_values,
+                                       all_labels=list(job_labels.values()))
         all_metrics.append(query_metrics)
         logger.info("job=%s  %s", job_id, "  ".join(f"{k}={v:.3f}" for k, v in query_metrics.items()))
 

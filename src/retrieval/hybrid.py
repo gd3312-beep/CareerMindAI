@@ -37,6 +37,45 @@ def reciprocal_rank_fusion(
     return fused
 
 
+def shortlist(job, candidates, bm25, dense, career, limit, skill_limit):
+    """Fuse independent channels, preserving original row IDs until feature extraction."""
+    from src.preprocessing.skill_normalizer import compute_semantic_skill_overlap
+
+    skills = []
+    for idx, candidate in enumerate(candidates):
+        score, _, _ = compute_semantic_skill_overlap(candidate["skills"], job["required_skills"])
+        if score > 0:
+            skills.append((idx, score))
+    skills.sort(key=lambda item: item[1], reverse=True)
+    channels = [bm25, dense, skills[:skill_limit], career]
+    fused = reciprocal_rank_fusion(channels)
+    logger.info("BM25=%d dense=%d skills=%d career=%d union=%d shortlist=%d",
+                *map(len, channels), len(fused), min(len(fused), limit))
+    return fused[:limit]
+
+
+def aligned_scores(indices, bm25, dense):
+    lexical, semantic = dict(bm25), dict(dense)
+    return {row: (lexical.get(idx, 0.0), semantic.get(idx, 0.0))
+            for row, idx in enumerate(indices)}
+
+
+def expand_shortlist(core, extra, limit):
+    """Reserve the original shortlist and fill spare slots from additional channels."""
+    seen = {idx for idx, _ in core}
+    return (core + [hit for hit in extra if hit[0] not in seen])[:limit]
+
+
+def combine_rankings(retrieval_ids, feature_results):
+    """Give retrieval and feature order equal votes, independent of score scale."""
+    positions = {cid: rank for rank, cid in enumerate(retrieval_ids, 1)}
+    combined = [
+        (cid, 1 / (60 + positions[cid]) + 1 / (60 + rank))
+        for rank, (cid, _) in enumerate(feature_results, 1)
+    ]
+    return sorted(combined, key=lambda pair: (-pair[1], positions[pair[0]]))
+
+
 def hybrid_search(
     bm25_results: list[tuple[int, float]],
     dense_results: list[tuple[int, float]],

@@ -3,6 +3,7 @@ Dense embedding retrieval using sentence-transformers and FAISS.
 """
 
 import logging
+from hashlib import sha256
 from pathlib import Path
 
 import faiss
@@ -21,6 +22,7 @@ def load_embedding_model(model_name: str = "sentence-transformers/all-MiniLM-L6-
     if model_name not in _MODEL_CACHE:
         logger.info("loading sentence-transformer model: %s", model_name)
         _MODEL_CACHE[model_name] = SentenceTransformer(model_name)
+        _MODEL_CACHE[model_name].cache_identity = model_name
     return _MODEL_CACHE[model_name]
 
 
@@ -44,13 +46,18 @@ def encode_texts(
     Returns:
         numpy array of shape (len(texts), embedding_dim), L2-normalized.
     """
-    # Check cache
-    if cache_path and cache_path.exists():
-        logger.info("loading cached embeddings from %s", cache_path.name)
-        cached = np.load(cache_path)
-        if cached.shape[0] == len(texts):
-            return cached.astype(np.float32)
-        logger.warning("cache size mismatch (%d vs %d), re-encoding", cached.shape[0], len(texts))
+    if cache_path:
+        identity = getattr(model, "cache_identity", None) or getattr(model, "model_name_or_path", None)
+        if not identity:
+            cache_path = None
+    if cache_path:
+        digest = sha256(identity.encode())
+        for text in texts:
+            digest.update(sha256(text.encode()).digest())
+        key = digest.hexdigest()
+        metadata = cache_path.with_suffix(".sha256")
+        if cache_path.exists() and metadata.exists() and metadata.read_text() == key:
+            return np.load(cache_path).astype(np.float32)
 
     # Encode
     embeddings = model.encode(
@@ -64,7 +71,9 @@ def encode_texts(
     # Cache
     if cache_path:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
+        metadata.unlink(missing_ok=True)
         np.save(cache_path, embeddings)
+        metadata.write_text(key)
         logger.info("cached %d embeddings (dim=%d) to %s", embeddings.shape[0], embeddings.shape[1], cache_path.name)
 
     return embeddings
