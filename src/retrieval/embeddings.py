@@ -1,47 +1,111 @@
-import logging
-from dataclasses import dataclass
-from hashlib import md5
-from math import sqrt
+"""
+Dense embedding retrieval using sentence-transformers and FAISS.
+"""
 
-from src.retrieval.bm25 import tokenize
+import logging
+from pathlib import Path
+
+import faiss
+import numpy as np
+from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
+# ── Model loading ────────────────────────────────────────────────────
 
-@dataclass
-class HashingEmbeddingModel:
-    n_features: int = 384
-
-    def encode_one(self, text: str) -> list[float]:
-        vector = [0.0] * self.n_features
-        tokens = tokenize(text)
-        grams = tokens + [f"{left}_{right}" for left, right in zip(tokens, tokens[1:])]
-        for gram in grams:
-            idx = int(md5(gram.encode("utf-8")).hexdigest(), 16) % self.n_features
-            vector[idx] += 1.0
-        norm = sqrt(sum(value * value for value in vector)) or 1.0
-        return [value / norm for value in vector]
+_MODEL_CACHE: dict[str, SentenceTransformer] = {}
 
 
-def load_embedding_model(model_name: str = "hashing") -> HashingEmbeddingModel:
-    logger.info("using lightweight hashing embeddings (%s)", model_name)
-    return HashingEmbeddingModel()
+def load_embedding_model(model_name: str = "sentence-transformers/all-MiniLM-L6-v2") -> SentenceTransformer:
+    """Load a sentence-transformer model (cached after first load)."""
+    if model_name not in _MODEL_CACHE:
+        logger.info("loading sentence-transformer model: %s", model_name)
+        _MODEL_CACHE[model_name] = SentenceTransformer(model_name)
+    return _MODEL_CACHE[model_name]
 
 
-def encode_texts(model: HashingEmbeddingModel, texts: list[str], batch_size: int = 64) -> list[list[float]]:
-    return [model.encode_one(text) for text in texts]
+# ── Encoding ─────────────────────────────────────────────────────────
 
+def encode_texts(
+    model: SentenceTransformer,
+    texts: list[str],
+    batch_size: int = 64,
+    cache_path: Path | None = None,
+) -> np.ndarray:
+    """
+    Encode texts into dense vectors using sentence-transformers.
 
-def build_faiss_index(embeddings: list[list[float]]) -> list[list[float]]:
+    Args:
+        model: Loaded SentenceTransformer model.
+        texts: List of text strings.
+        batch_size: Batch size for encoding.
+        cache_path: If provided, save/load embeddings to/from this .npy file.
+
+    Returns:
+        numpy array of shape (len(texts), embedding_dim), L2-normalized.
+    """
+    # Check cache
+    if cache_path and cache_path.exists():
+        logger.info("loading cached embeddings from %s", cache_path.name)
+        cached = np.load(cache_path)
+        if cached.shape[0] == len(texts):
+            return cached.astype(np.float32)
+        logger.warning("cache size mismatch (%d vs %d), re-encoding", cached.shape[0], len(texts))
+
+    # Encode
+    embeddings = model.encode(
+        texts,
+        batch_size=batch_size,
+        show_progress_bar=len(texts) > 100,
+        normalize_embeddings=True,
+    )
+    embeddings = np.array(embeddings, dtype=np.float32)
+
+    # Cache
+    if cache_path:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(cache_path, embeddings)
+        logger.info("cached %d embeddings (dim=%d) to %s", embeddings.shape[0], embeddings.shape[1], cache_path.name)
+
     return embeddings
 
 
+# ── FAISS index ──────────────────────────────────────────────────────
+
+def build_faiss_index(embeddings: np.ndarray) -> faiss.IndexFlatIP:
+    """
+    Build a FAISS IndexFlatIP (inner product = cosine similarity on normalized vectors).
+    """
+    embeddings = np.ascontiguousarray(embeddings, dtype=np.float32)
+    dim = embeddings.shape[1]
+    index = faiss.IndexFlatIP(dim)
+    index.add(embeddings)
+    logger.info("built FAISS IndexFlatIP (%d vectors, dim=%d)", embeddings.shape[0], dim)
+    return index
+
+
+# ── Search ───────────────────────────────────────────────────────────
+
 def dense_search(
-    index: list[list[float]],
-    query_embedding: list[list[float]] | list[float],
+    index: faiss.IndexFlatIP,
+    query_embedding: np.ndarray,
     top_k: int = 50,
 ) -> list[tuple[int, float]]:
-    query = query_embedding[0] if query_embedding and isinstance(query_embedding[0], list) else query_embedding
-    scores = [sum(left * right for left, right in zip(row, query)) for row in index]
-    ranked = sorted(enumerate(scores), key=lambda item: item[1], reverse=True)
-    return [(idx, float(score)) for idx, score in ranked[:top_k]]
+    """
+    Retrieve top-k candidates by embedding similarity using FAISS.
+
+    Args:
+        index: FAISS index built from candidate embeddings.
+        query_embedding: Query vector(s) of shape (1, dim) or (dim,).
+        top_k: Number of results to return.
+
+    Returns:
+        List of (candidate_index, similarity_score) sorted descending.
+    """
+    query = np.array(query_embedding, dtype=np.float32)
+    if query.ndim == 1:
+        query = query.reshape(1, -1)
+
+    k = min(top_k, index.ntotal)
+    scores, indices = index.search(query, k)
+    return [(int(idx), float(score)) for idx, score in zip(indices[0], scores[0]) if idx >= 0]
